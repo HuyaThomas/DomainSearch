@@ -2,9 +2,25 @@ async function safeFetch(input, init) {
     try {
         const res = await fetch(input, init);
         const text = await res.text();
-        return { ok: res.ok, status: res.status, text: text };
+        return {
+            ok: res.ok,
+            status: res.status,
+            text: text,
+            url: res.url || String(input || ''),
+            redirected: res.redirected,
+            contentType: res.headers.get('content-type') || '',
+            responseType: res.type || ''
+        };
     } catch(e) {
-        return { ok: false, status: 0, text: String(e) };
+        return {
+            ok: false,
+            status: 0,
+            text: String(e),
+            url: String(input || ''),
+            redirected: false,
+            contentType: '',
+            responseType: ''
+        };
     }
 }
 
@@ -154,9 +170,71 @@ function extractAiqichaFields(html) {
     return { company, legal, capital, phone, email };
 }
 
-function hasUsefulAiqichaData(fields) {
+function hasAiqichaDetailData(fields) {
     if (!fields) return false;
-    return !!(fields.company || fields.legal || fields.capital || fields.phone || fields.email);
+    return !!(fields.legal || fields.capital || fields.phone || fields.email);
+}
+
+function mergeAiqichaFields(primary, fallback, companyName) {
+    primary = primary || {};
+    fallback = fallback || {};
+    return {
+        company: primary.company || fallback.company || companyName || '',
+        legal: primary.legal || fallback.legal || '',
+        capital: primary.capital || fallback.capital || '',
+        phone: primary.phone || fallback.phone || '',
+        email: primary.email || fallback.email || ''
+    };
+}
+
+function getAiqichaRestrictionReason(response) {
+    if (!response) return 'empty_response';
+    if (response.responseType === 'opaqueredirect') return 'redirect_challenge';
+    if (response.status === 401 || response.status === 403 || response.status === 429) {
+        return 'http_' + response.status;
+    }
+
+    const source = String(response.text || '');
+    if (!source.trim()) return 'empty_response';
+
+    const responseUrl = String(response.url || '');
+    if (responseUrl && !/^https:\/\/aiqicha\.baidu\.com(?:\/|$)/i.test(responseUrl)) {
+        if (/captcha|verify|wappass\.baidu\.com|passport\.baidu\.com/i.test(responseUrl)) {
+            return 'captcha_redirect';
+        }
+        return 'unexpected_redirect';
+    }
+
+    const titleMatch = source.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+    const title = titleMatch ? stripTags(titleMatch[1]) : '';
+    if (/\u5b89\u5168\u9a8c\u8bc1|\u767e\u5ea6\u5b89\u5168\u9a8c\u8bc1|\u8bbf\u95ee\u5f02\u5e38|\u8bbf\u95ee\u53d7\u9650|\u9a8c\u8bc1\u7801|\u8bf7\u6c42\u5f02\u5e38|\u8bbf\u95ee\u8fc7\u4e8e\u9891\u7e41/.test(title)) {
+        return 'challenge_page';
+    }
+    if (/wappass\.baidu\.com\/static\/captcha|\u767e\u5ea6\u5b89\u5168\u9a8c\u8bc1|\u8bf7\u5b8c\u6210(?:\u5b89\u5168)?\u9a8c\u8bc1/.test(source)) {
+        return 'challenge_page';
+    }
+
+    return '';
+}
+
+function looksLikeAiqichaNoResults(html) {
+    const source = String(html || '');
+    return /"resultList"\s*:\s*\[\s*\]/i.test(source)
+        || /\u6682\u65e0(?:\u76f8\u5173)?(?:\u4f01\u4e1a|\u641c\u7d22\u7ed3\u679c|\u6570\u636e)/.test(source)
+        || /\u672a\u627e\u5230(?:\u76f8\u5173)?(?:\u4f01\u4e1a|\u641c\u7d22\u7ed3\u679c)/.test(source)
+        || /\u6ca1\u6709\u627e\u5230(?:\u76f8\u5173)?(?:\u4f01\u4e1a|\u641c\u7d22\u7ed3\u679c)/.test(source);
+}
+
+async function fetchAiqichaPage(url) {
+    return await safeFetch(url, {
+        credentials: 'include',
+        cache: 'no-store',
+        redirect: 'manual',
+        headers: {
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8'
+        }
+    });
 }
 
 function extractAiqichaPageData(html) {
@@ -251,7 +329,7 @@ function scoreAiqichaSearchCandidate(normalizedQuery, name, item, index) {
         }
     }
 
-    if ((item.openStatus || '') === '??') score += 5;
+    if ((item.openStatus || '') === '\u5b58\u7eed') score += 5;
     if (item.legalPerson) score += 3;
     if (item.titleLegal) score += 2;
     if (item.regCap) score += 3;
@@ -407,50 +485,6 @@ function extractAiqichaSearchResult(input, query) {
     return null;
 }
 
-async function captureAiqichaSnapshot(url) {
-    return await new Promise((resolve) => {
-        chrome.tabs.create({ url: url, active: false }, (tab) => {
-            if (!tab || !tab.id) { resolve(null); return; }
-            const tabId = tab.id;
-            let finished = false;
-            let timer = null;
-
-            const finish = (payload) => {
-                if (finished) return;
-                finished = true;
-                if (timer) clearTimeout(timer);
-                chrome.tabs.onUpdated.removeListener(listener);
-                try { chrome.tabs.remove(tabId); } catch (e) {}
-                resolve(payload);
-            };
-
-            const readPage = () => {
-                chrome.scripting.executeScript({
-                    target: { tabId: tabId },
-                    func: () => ({
-                        href: location.href || '',
-                        title: document.title || '',
-                        pageData: window.pageData || null,
-                        html: document.documentElement ? document.documentElement.outerHTML : ''
-                    })
-                }, (results) => {
-                    if (chrome.runtime.lastError) { finish(null); return; }
-                    const data = results && results[0] && results[0].result ? results[0].result : null;
-                    finish(data);
-                });
-            };
-
-            const listener = (tid, changeInfo) => {
-                if (tid === tabId && changeInfo.status === 'complete') {
-                    setTimeout(readPage, 1200);
-                }
-            };
-
-            chrome.tabs.onUpdated.addListener(listener);
-            timer = setTimeout(readPage, 15000);
-        });
-    });
-}
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     (async () => {
         if (msg && msg.type === 'resolveTarget') {
@@ -759,275 +793,260 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
 
         if (msg && msg.type === 'queryICP') {
-            const q = msg.query || '';
+            const q = String(msg.query || '').trim();
+            const searchUrl = 'https://aiqicha.baidu.com/s?q=' + encodeURIComponent(q);
+
+            const respondRestricted = (reason, debug) => {
+                sendResponse({
+                    source: 'aiqicha',
+                    url: searchUrl,
+                    error: 'aiqicha_restricted',
+                    message: '\u7231\u4f01\u67e5\u9650\u5236\u4e86\u672c\u6b21\u67e5\u8be2\uff0c\u8bf7\u5148\u767b\u5f55',
+                    restrictionReason: reason,
+                    debug: debug
+                });
+            };
+
+            const respondWithFields = (fields, url, debug, warning) => {
+                const payload = {
+                    source: 'aiqicha',
+                    url: url || searchUrl,
+                    company: fields.company || q,
+                    legal: fields.legal || '',
+                    capital: fields.capital || '',
+                    phone: fields.phone || '',
+                    email: fields.email || '',
+                    debug: debug
+                };
+                if (warning) {
+                    payload.warning = warning;
+                    payload.message = '\u7231\u4f01\u67e5\u9650\u5236\u4e86\u672c\u6b21\u67e5\u8be2\uff0c\u8bf7\u5148\u767b\u5f55';
+                }
+                sendResponse(payload);
+            };
+
+            if (!q) {
+                sendResponse({
+                    source: 'aiqicha',
+                    url: searchUrl,
+                    error: 'invalid_query'
+                });
+                return;
+            }
 
             try {
-                const homeUrl = 'https://aiqicha.baidu.com/';
-                await safeFetch(homeUrl, { 
-                    credentials: 'include',
-                    headers: {
-                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-                        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8',
-                        'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-                        'Accept-Encoding': 'gzip, deflate, br'
-                    }
-                });
+                const rSearch = await fetchAiqichaPage(searchUrl);
+                const searchRestriction = getAiqichaRestrictionReason(rSearch);
+                const searchDebug = {
+                    searchUrl: { url: searchUrl, purpose: 'search company info' },
+                    searchStatus: rSearch.status,
+                    responseUrl: rSearch.url,
+                    redirected: rSearch.redirected,
+                    contentType: rSearch.contentType,
+                    responseType: rSearch.responseType,
+                    htmlSample: String(rSearch.text || '').substring(0, 1000)
+                };
 
-                const searchUrl = 'https://aiqicha.baidu.com/s?q=' + encodeURIComponent(q);
-                const snapshot = await captureAiqichaSnapshot(searchUrl);
-                if (snapshot) {
-                    const aiqichaSnapshotHit = extractAiqichaSearchResult(snapshot.pageData || snapshot.html || snapshot.source || '', q);
-                    if (aiqichaSnapshotHit && hasUsefulAiqichaData(aiqichaSnapshotHit.fields)) {
-                        sendResponse({
-                            source: 'aiqicha',
-                            url: searchUrl,
-                            company: aiqichaSnapshotHit.fields.company || q,
-                            legal: aiqichaSnapshotHit.fields.legal,
-                            capital: aiqichaSnapshotHit.fields.capital,
-                            phone: aiqichaSnapshotHit.fields.phone,
-                            email: aiqichaSnapshotHit.fields.email,
-                            debug: {
-                                searchUrl: { url: searchUrl, purpose: 'search company info' },
-                                searchStatus: 200,
-                                selection: {
-                                    method: aiqichaSnapshotHit.selected.source,
-                                    candidateCount: aiqichaSnapshotHit.resultCount,
-                                    chosenIndex: aiqichaSnapshotHit.selected.index,
-                                    chosenPid: aiqichaSnapshotHit.selected.pid,
-                                    chosenName: aiqichaSnapshotHit.selected.name,
-                                    chosenScore: aiqichaSnapshotHit.selected.score
-                                },
-                                extracted: aiqichaSnapshotHit.fields,
-                                selectedSample: aiqichaSnapshotHit.sample,
-                                snapshot: {
-                                    href: snapshot.href || '',
-                                    title: snapshot.title || ''
-                                },
-                                htmlSample: String(snapshot.html || '').substring(0, 1000)
-                            }
-                        });
-                        return;
-                    }
+                if (searchRestriction) {
+                    respondRestricted(searchRestriction, searchDebug);
+                    return;
                 }
 
-                const rSearch = await safeFetch(searchUrl, { 
-                    credentials: 'include',
-                    headers: {
-                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-                        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8',
-                        'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-                        'Accept-Encoding': 'gzip, deflate, br',
-                        'Referer': 'https://aiqicha.baidu.com/'
-                    }
-                });
-
-                if (!rSearch.ok) { 
-                    sendResponse({ 
-                        source: 'aiqicha', 
-                        url: searchUrl, 
-                        error: 'search_failed', 
-                        debug: { 
-                            searchUrl: { url: searchUrl, purpose: '搜索公司信息' }, 
-                            searchStatus: rSearch.status
-                        } 
-                    }); 
-                    return; 
+                if (!rSearch.ok) {
+                    sendResponse({
+                        source: 'aiqicha',
+                        url: searchUrl,
+                        error: 'search_failed',
+                        debug: searchDebug
+                    });
+                    return;
                 }
 
                 const html = rSearch.text || '';
                 const searchHit = extractAiqichaSearchResult(html, q);
                 const searchExtracted = extractAiqichaFields(html);
+                const searchFields = mergeAiqichaFields(
+                    searchHit && searchHit.fields,
+                    searchExtracted,
+                    q
+                );
+                let candidates = collectAiqichaCandidates(html, q);
+                const selectedName = searchHit && searchHit.selected
+                    ? searchHit.selected.name
+                    : searchFields.company;
+                const selectedPid = searchHit && searchHit.selected
+                    ? String(searchHit.selected.pid || '')
+                    : '';
 
-                if (searchHit && hasUsefulAiqichaData(searchHit.fields)) {
-                    sendResponse({
-                        source: 'aiqicha',
-                        url: searchUrl,
-                        company: searchHit.fields.company || q,
-                        legal: searchHit.fields.legal,
-                        capital: searchHit.fields.capital,
-                        phone: searchHit.fields.phone,
-                        email: searchHit.fields.email,
-                        debug: {
-                            searchUrl: { url: searchUrl, purpose: '搜索公司信息' },
-                            searchStatus: rSearch.status,
-                            selection: {
-                                method: 'pageData-resultList',
-                                candidateCount: searchHit.resultCount,
-                                chosenIndex: searchHit.selected.index,
-                                chosenPid: searchHit.selected.pid,
-                                chosenName: searchHit.selected.name,
-                                chosenScore: searchHit.selected.score
-                            },
-                            extracted: searchHit.fields,
-                            selectedSample: searchHit.sample,
-                            htmlSample: html.substring(0, 1000)
-                        }
+                if (/^[A-Za-z0-9_-]{5,}$/.test(selectedPid)
+                    && !candidates.some(candidate => candidate.path.includes(selectedPid))) {
+                    candidates.push({
+                        path: '/company_detail_' + selectedPid,
+                        name: selectedName,
+                        kind: 'pageData-pid',
+                        score: scoreCompanyMatch(q, selectedName, '/company_detail_' + selectedPid)
                     });
-                    return;
                 }
 
-                const candidates = collectAiqichaCandidates(html, q);
+                const normalizedSelectedName = normalizeCompanyName(selectedName || q);
+                candidates = candidates.map((candidate, index) => {
+                    let selectionScore = candidate.score || 0;
+                    const normalizedCandidateName = normalizeCompanyName(candidate.name);
+                    if (selectedPid && candidate.path.includes(selectedPid)) selectionScore += 300;
+                    if (normalizedSelectedName && normalizedCandidateName === normalizedSelectedName) {
+                        selectionScore += 200;
+                    } else {
+                        selectionScore += scoreCompanyMatch(selectedName || q, candidate.name, candidate.path);
+                    }
+                    return { ...candidate, index: index, selectionScore: selectionScore };
+                }).sort((a, b) => b.selectionScore - a.selectionScore);
+
+                const selectionDebug = searchHit ? {
+                    method: searchHit.selected.source,
+                    candidateCount: searchHit.resultCount,
+                    chosenIndex: searchHit.selected.index,
+                    chosenPid: searchHit.selected.pid,
+                    chosenName: searchHit.selected.name,
+                    chosenScore: searchHit.selected.score
+                } : {
+                    method: 'html-candidates',
+                    candidateCount: candidates.length,
+                    chosenName: candidates[0] ? candidates[0].name : ''
+                };
 
                 if (!candidates.length) {
-                    if (hasUsefulAiqichaData(searchExtracted)) {
+                    if (hasAiqichaDetailData(searchFields)) {
+                        respondWithFields(searchFields, searchUrl, {
+                            ...searchDebug,
+                            selection: { ...selectionDebug, detailMethod: 'search-page-only' },
+                            extracted: searchFields
+                        });
+                        return;
+                    }
+
+                    if (looksLikeAiqichaNoResults(html)) {
                         sendResponse({
                             source: 'aiqicha',
                             url: searchUrl,
-                            company: searchExtracted.company || q,
-                            legal: searchExtracted.legal,
-                            capital: searchExtracted.capital,
-                            phone: searchExtracted.phone,
-                            email: searchExtracted.email,
+                            error: 'not_found',
                             debug: {
-                                searchUrl: { url: searchUrl, purpose: '搜索公司信息' },
-                                searchStatus: rSearch.status,
-                                selection: { method: 'search-page-fallback', candidateCount: 0 },
-                                extracted: {
-                                    company: searchExtracted.company || q,
-                                    legal: searchExtracted.legal,
-                                    capital: searchExtracted.capital,
-                                    phone: searchExtracted.phone,
-                                    email: searchExtracted.email
-                                },
-                                htmlSample: html.substring(0, 1000)
+                                ...searchDebug,
+                                selection: selectionDebug,
+                                extracted: searchFields
                             }
                         });
                         return;
                     }
 
-                    sendResponse({ 
-                        source: 'aiqicha', 
-                        url: searchUrl, 
-                        error: 'detail_link_not_found', 
-                        debug: { 
-                            searchUrl: { url: searchUrl, purpose: '搜索公司信息' }, 
-                            searchStatus: rSearch.status,
-                            selection: { method: 'search-page', candidateCount: 0 },
-                            htmlSample: html.substring(0, 1000)
-                        } 
-                    }); 
-                    return; 
+                    respondRestricted('session_required', {
+                        ...searchDebug,
+                        selection: selectionDebug,
+                        extracted: searchFields
+                    });
+                    return;
                 }
 
                 const tried = [];
                 const maxAttempts = Math.min(candidates.length, 5);
                 for (let i = 0; i < maxAttempts; i++) {
                     const candidate = candidates[i];
-                    const detailUrl = 'https://aiqicha.baidu.com' + candidate.path;
-                    const rDetail = await safeFetch(detailUrl, { 
-                        credentials: 'include',
-                        headers: {
-                            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-                            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8',
-                            'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-                            'Accept-Encoding': 'gzip, deflate, br',
-                            'Referer': searchUrl
-                        }
-                    });
+                    let detailUrl;
+                    try {
+                        detailUrl = new URL(candidate.path, 'https://aiqicha.baidu.com/').href;
+                    } catch (e) {
+                        continue;
+                    }
+                    if (!/^https:\/\/aiqicha\.baidu\.com\//i.test(detailUrl)) continue;
 
+                    const rDetail = await fetchAiqichaPage(detailUrl);
+                    const detailRestriction = getAiqichaRestrictionReason(rDetail);
                     const detailHtml = rDetail.text || '';
-                    const extracted = extractAiqichaFields(detailHtml);
+                    const extracted = detailRestriction ? {} : extractAiqichaFields(detailHtml);
+                    const mergedFields = mergeAiqichaFields(extracted, searchFields, candidate.name || q);
+
                     tried.push({
                         path: candidate.path,
                         name: candidate.name,
-                        score: candidate.score,
+                        score: candidate.selectionScore,
                         status: rDetail.status,
                         ok: rDetail.ok,
-                        htmlSample: detailHtml.substring(0, 1000),
-                        extracted: extracted
+                        responseUrl: rDetail.url,
+                        restrictionReason: detailRestriction,
+                        extracted: extracted,
+                        htmlSample: detailHtml.substring(0, 1000)
                     });
 
-                    if (rDetail.ok && hasUsefulAiqichaData(extracted)) {
-                        sendResponse({ 
-                            source: 'aiqicha', 
-                            url: detailUrl, 
-                            company: extracted.company || candidate.name || q, 
-                            legal: extracted.legal, 
-                            capital: extracted.capital, 
-                            phone: extracted.phone, 
-                            email: extracted.email, 
-                            debug: {
-                                searchUrl: { url: searchUrl, purpose: '搜索公司信息' },
-                                searchStatus: rSearch.status,
-                                selection: {
-                                    method: 'candidate-detail',
-                                    candidateCount: candidates.length,
-                                    chosenIndex: i,
-                                    chosenPath: candidate.path,
-                                    chosenName: candidate.name,
-                                    chosenScore: candidate.score
-                                },
-                                candidates: candidates.slice(0, 5),
-                                tried: tried,
-                                detailUrl: { url: detailUrl, purpose: '获取公司详细信息' },
-                                detailStatus: rDetail.status,
-                                extracted: {
-                                    company: extracted.company || candidate.name || q,
-                                    legal: extracted.legal,
-                                    capital: extracted.capital,
-                                    phone: extracted.phone,
-                                    email: extracted.email
-                                },
-                                detailHtmlSample: detailHtml.substring(0, 1000)
-                            } 
+                    if (!detailRestriction && rDetail.ok && hasAiqichaDetailData(mergedFields)) {
+                        respondWithFields(mergedFields, detailUrl, {
+                            ...searchDebug,
+                            selection: {
+                                ...selectionDebug,
+                                detailMethod: 'candidate-detail',
+                                chosenDetailIndex: i,
+                                chosenPath: candidate.path,
+                                chosenName: candidate.name,
+                                chosenScore: candidate.selectionScore
+                            },
+                            candidates: candidates.slice(0, 5),
+                            tried: tried,
+                            extracted: mergedFields
                         });
                         return;
                     }
                 }
 
-                const bestCandidate = candidates[0];
-                const fallbackDetailUrl = 'https://aiqicha.baidu.com' + bestCandidate.path;
-                const fallbackExtracted = hasUsefulAiqichaData(searchExtracted)
-                    ? searchExtracted
-                    : (tried.length ? tried[tried.length - 1].extracted : searchExtracted);
-                sendResponse({
-                    source: 'aiqicha',
-                    url: fallbackDetailUrl,
-                    company: fallbackExtracted.company || bestCandidate.name || q,
-                    legal: fallbackExtracted.legal,
-                    capital: fallbackExtracted.capital,
-                    phone: fallbackExtracted.phone,
-                    email: fallbackExtracted.email,
-                    debug: {
-                        searchUrl: { url: searchUrl, purpose: '搜索公司信息' },
-                        searchStatus: rSearch.status,
-                        selection: {
-                            method: 'candidate-detail-fallback',
-                            candidateCount: candidates.length,
-                            bestPath: bestCandidate.path,
-                            bestName: bestCandidate.name,
-                            bestScore: bestCandidate.score
-                        },
+                const restrictionAttempt = tried.find(attempt => attempt.restrictionReason);
+                if (hasAiqichaDetailData(searchFields)) {
+                    respondWithFields(searchFields, searchUrl, {
+                        ...searchDebug,
+                        selection: { ...selectionDebug, detailMethod: 'search-page-fallback' },
                         candidates: candidates.slice(0, 5),
                         tried: tried,
-                        detailUrl: { url: fallbackDetailUrl, purpose: '获取公司详细信息' },
-                        detailStatus: tried.length ? tried[tried.length - 1].status : 0,
-                        extracted: {
-                            company: fallbackExtracted.company || bestCandidate.name || q,
-                            legal: fallbackExtracted.legal,
-                            capital: fallbackExtracted.capital,
-                            phone: fallbackExtracted.phone,
-                            email: fallbackExtracted.email
-                        },
-                        detailHtmlSample: tried.length ? tried[tried.length - 1].htmlSample : html.substring(0, 1000)
+                        extracted: searchFields
+                    }, restrictionAttempt ? 'aiqicha_restricted' : '');
+                    return;
+                }
+
+                if (restrictionAttempt || tried.some(attempt => attempt.ok && !hasAiqichaDetailData(attempt.extracted))) {
+                    respondRestricted(
+                        restrictionAttempt ? restrictionAttempt.restrictionReason : 'session_required',
+                        {
+                            ...searchDebug,
+                            selection: selectionDebug,
+                            candidates: candidates.slice(0, 5),
+                            tried: tried,
+                            extracted: searchFields
+                        }
+                    );
+                    return;
+                }
+
+                sendResponse({
+                    source: 'aiqicha',
+                    url: searchUrl,
+                    error: 'detail_failed',
+                    debug: {
+                        ...searchDebug,
+                        selection: selectionDebug,
+                        candidates: candidates.slice(0, 5),
+                        tried: tried,
+                        extracted: searchFields
                     }
                 });
                 return;
-
-            } catch(e) { 
-                sendResponse({ 
-                    source: 'aiqicha', 
-                    url: '', 
+            } catch(e) {
+                sendResponse({
+                    source: 'aiqicha',
+                    url: searchUrl,
                     error: String(e),
                     debug: {
-                        purpose: '获取公司信息',
+                        purpose: 'get company info',
                         error: String(e)
                     }
-                }); 
-                return; 
+                });
+                return;
             }
         }
-
         sendResponse({});
     })();
     return true;
