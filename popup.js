@@ -10,6 +10,7 @@ document.addEventListener('DOMContentLoaded', function() {
     var capitalEl = document.getElementById('card-capital');
     var phoneEl = document.getElementById('card-phone');
     var emailEl = document.getElementById('card-email');
+    var aiqichaStatusEl = document.getElementById('aiqicha-status');
     var icpCompanyEl = document.getElementById('card-icp-company');
     var icpNumberEl = document.getElementById('card-icp-number');
     var icpStatusEl = document.getElementById('card-icp-status');
@@ -96,6 +97,48 @@ document.addEventListener('DOMContentLoaded', function() {
         return s;
     }
 
+    function setAiqichaStatus(message, loginUrl) {
+        if (!aiqichaStatusEl) return;
+        aiqichaStatusEl.replaceChildren();
+        aiqichaStatusEl.hidden = !message;
+        if (!message) return;
+
+        aiqichaStatusEl.appendChild(document.createTextNode(message + ' '));
+        if (loginUrl) {
+            var loginLink = document.createElement('a');
+            loginLink.className = 'aiqicha-login-link';
+            loginLink.href = loginUrl;
+            loginLink.target = '_blank';
+            loginLink.rel = 'noopener noreferrer';
+            loginLink.textContent = '\u7231\u4f01\u67e5\u767b\u5f55';
+            aiqichaStatusEl.appendChild(loginLink);
+        }
+    }
+    function renderAiqichaResult(result) {
+        result = result || {};
+        if (result.company) setText(companyEl, decodeUnicode(result.company));
+        setText(legalEl, result.legal ? decodeUnicode(result.legal) : '');
+        setText(capitalEl, result.capital ? formatCapital(result.capital) : '');
+        setText(phoneEl, result.phone || '');
+        setText(emailEl, result.email || '');
+
+        if (result.error === 'aiqicha_restricted' || result.warning === 'aiqicha_restricted') {
+            var loginUrl = /^https:\/\/aiqicha\.baidu\.com\//i.test(result.url || '')
+                ? result.url
+                : 'https://aiqicha.baidu.com/';
+            setAiqichaStatus(
+                result.message || '\u7231\u4f01\u67e5\u9650\u5236\u4e86\u672c\u6b21\u67e5\u8be2\uff0c\u8bf7\u5148\u767b\u5f55',
+                loginUrl
+            );
+        } else if (result.error === 'not_found') {
+            setAiqichaStatus('\u672a\u67e5\u8be2\u5230\u4f01\u4e1a\u4fe1\u606f');
+        } else if (result.error) {
+            setAiqichaStatus('\u7231\u4f01\u67e5\u4fe1\u606f\u83b7\u53d6\u5931\u8d25');
+        } else {
+            setAiqichaStatus('');
+        }
+    }
+
     function getActiveHost(cb) {
         chrome.tabs.query({active: true, currentWindow: true}, function(tabs) {
             try {
@@ -150,6 +193,8 @@ document.addEventListener('DOMContentLoaded', function() {
         setLoading(capitalEl);
         setLoading(phoneEl);
         setLoading(emailEl);
+        setLoading(icpCompanyEl);
+        setAiqichaStatus('');
         setLoading(icpNumberEl);
         setLoading(icpStatusEl);
         
@@ -169,56 +214,47 @@ document.addEventListener('DOMContentLoaded', function() {
             setText(ipKvEl, '未获取到');
         });
 
-        // 先获取备案信息，然后用主办单位名称去爱企查搜索详细信息
+        // Use the ICP owner name as the exact company query.
         queryAizhan(q).then(function(r) {
-            if (r && r.source === 'aizhan') {
-                if (r.company) { 
-                    setText(icpCompanyEl, decodeUnicode(r.company)); 
-                    // ??
-                    setText(companyEl, decodeUnicode(r.company)); 
-                    
-                    // ??
-                    queryICP(r.company).then(function(aiqichaResult) {
-                        if (aiqichaResult.source === 'aiqicha') {
-                            if (aiqichaResult.legal) { 
-                                setText(legalEl, decodeUnicode(aiqichaResult.legal)); 
-                            }
-                            if (aiqichaResult.capital) { 
-                                setText(capitalEl, formatCapital(aiqichaResult.capital)); 
-                            }
-                            if (aiqichaResult.phone) { 
-                                setText(phoneEl, aiqichaResult.phone); 
-                            }
-                            if (aiqichaResult.email) { 
-                                setText(emailEl, aiqichaResult.email); 
-                            }
-                            
-                            // ??
-                            if (aiqichaResult.debug) {
-                                showDebugPatch({ aizhan: r.debug, [aiqichaResult.source]: aiqichaResult.debug });
-                            }
-                        }
-                    }).catch(function(error) {
-                        // ??
-                        showDebugPatch({ aizhan: r.debug, aiqichaError: String(error) });
-                    });
-                }
-                if (r.icpNumber) { 
-                    setText(icpNumberEl, r.icpNumber); 
-                }
-                if (r.icpStatus) { 
-                    setText(icpStatusEl, r.icpStatus); 
-                }
-                                     
-                if (r.debug) {
-                    showDebugPatch({ aizhan: r.debug });
-                }
+            if (!r || r.source !== 'aizhan') {
+                setText(companyEl, '');
+                setText(icpCompanyEl, '');
+                setText(icpNumberEl, '');
+                setText(icpStatusEl, '');
+                renderAiqichaResult(null);
+                return;
             }
+
+            var company = r.company ? decodeUnicode(r.company) : '';
+            setText(icpCompanyEl, company);
+            setText(companyEl, company);
+            setText(icpNumberEl, r.icpNumber || '');
+            setText(icpStatusEl, r.icpStatus || '');
+
+            if (r.debug) showDebugPatch({ aizhan: r.debug });
+
+            if (!company) {
+                renderAiqichaResult(null);
+                return;
+            }
+
+            queryICP(company).then(function(aiqichaResult) {
+                renderAiqichaResult(aiqichaResult || { error: 'empty_response' });
+                if (aiqichaResult && aiqichaResult.debug) {
+                    showDebugPatch({ aiqicha: aiqichaResult.debug });
+                }
+            }).catch(function(error) {
+                renderAiqichaResult({ error: 'request_failed' });
+                showDebugPatch({ aiqichaError: String(error) });
+            });
         }).catch(function(error) {
-            // ???
+            setText(companyEl, '');
+            setText(icpCompanyEl, '');
+            setText(icpNumberEl, '');
+            setText(icpStatusEl, '');
+            renderAiqichaResult(null);
             showDebugPatch({ aizhanError: String(error) });
         });
-
         // ??VirusTotal?
         loadVirusTotalData(q);
     }
@@ -368,8 +404,8 @@ document.addEventListener('DOMContentLoaded', function() {
                 if (vtScoreEl) vtScoreEl.textContent = '-';
                 if (vtTotalEnginesEl) vtTotalEnginesEl.textContent = '-';
                 if (vtMaliciousCountEl) vtMaliciousCountEl.textContent = '-';
-                if (vtStatusEl) vtStatusEl.textContent = '您还未配置VirusTotal API Key';
-                if (vtVendorsEl) vtVendorsEl.innerHTML = '<div class="error">您还未配置VirusTotal API Key</div>';
+                if (vtStatusEl) vtStatusEl.textContent = '-';
+                if (vtVendorsEl) vtVendorsEl.innerHTML = '<div class="error vt-api-key-warning">您还未配置VirusTotal API Key</div>';
                 if (vtDebugToggle) vtDebugToggle.style.display = 'none';
                 if (vtDebugBox) vtDebugBox.style.display = 'none';
                 return;
