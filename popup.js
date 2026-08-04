@@ -11,6 +11,7 @@ document.addEventListener('DOMContentLoaded', function() {
     var phoneEl = document.getElementById('card-phone');
     var emailEl = document.getElementById('card-email');
     var aiqichaStatusEl = document.getElementById('aiqicha-status');
+    var aizhanStatusEl = document.getElementById('aizhan-status');
     var icpCompanyEl = document.getElementById('card-icp-company');
     var icpNumberEl = document.getElementById('card-icp-number');
     var icpStatusEl = document.getElementById('card-icp-status');
@@ -61,6 +62,14 @@ document.addEventListener('DOMContentLoaded', function() {
         } catch(e) { 
             return str || ''; 
         }
+    }
+
+    function normalizeFetchedValue(value) {
+        var text = decodeUnicode(String(value || '')).trim();
+        if (!text || /^(?:[-\u2013\u2014]+|\/+|N\/A|null|undefined|\u6682\u65e0|\u65e0|\u672a\u77e5)$/i.test(text)) {
+            return '';
+        }
+        return text;
     }
     
     function normalizeNumber(n) {
@@ -114,6 +123,31 @@ document.addEventListener('DOMContentLoaded', function() {
             aiqichaStatusEl.appendChild(loginLink);
         }
     }
+
+    function buildAizhanQueryUrl(query, responseUrl) {
+        var url = String(responseUrl || '');
+        if (/^https:\/\/www\.aizhan\.com\/cha\/[^?#]+/i.test(url)) return url;
+        return 'https://www.aizhan.com/cha/' + encodeURIComponent(String(query || '').trim());
+    }
+
+    function setAizhanStatus(message, queryUrl) {
+        if (!aizhanStatusEl) return;
+        aizhanStatusEl.replaceChildren();
+        aizhanStatusEl.hidden = !message;
+        if (!message) return;
+
+        aizhanStatusEl.appendChild(document.createTextNode(message + ' '));
+        if (queryUrl) {
+            var queryLink = document.createElement('a');
+            queryLink.className = 'aizhan-query-link';
+            queryLink.href = queryUrl;
+            queryLink.target = '_blank';
+            queryLink.rel = 'noopener noreferrer';
+            queryLink.textContent = '\u7231\u7ad9\u67e5\u8be2';
+            aizhanStatusEl.appendChild(queryLink);
+        }
+    }
+
     function renderAiqichaResult(result) {
         result = result || {};
         if (result.company) setText(companyEl, decodeUnicode(result.company));
@@ -195,6 +229,7 @@ document.addEventListener('DOMContentLoaded', function() {
         setLoading(emailEl);
         setLoading(icpCompanyEl);
         setAiqichaStatus('');
+        setAizhanStatus('');
         setLoading(icpNumberEl);
         setLoading(icpStatusEl);
         
@@ -216,28 +251,37 @@ document.addEventListener('DOMContentLoaded', function() {
 
         // Use the ICP owner name as the exact company query.
         queryAizhan(q).then(function(r) {
+            var aizhanUrl = buildAizhanQueryUrl(q, r && r.url);
             if (!r || r.source !== 'aizhan') {
                 setText(companyEl, '');
                 setText(icpCompanyEl, '');
                 setText(icpNumberEl, '');
                 setText(icpStatusEl, '');
                 renderAiqichaResult(null);
+                setAizhanStatus('\u7231\u7ad9\u83b7\u53d6\u4fe1\u606f\u5931\u8d25\uff0c\u8bf7\u624b\u52a8\u8bbf\u95ee', aizhanUrl);
                 return;
             }
 
-            var company = r.company ? decodeUnicode(r.company) : '';
+            var company = normalizeFetchedValue(r.company);
+            var icpNumber = normalizeFetchedValue(r.icpNumber);
+            var icpStatus = normalizeFetchedValue(r.icpStatus);
             setText(icpCompanyEl, company);
             setText(companyEl, company);
-            setText(icpNumberEl, r.icpNumber || '');
-            setText(icpStatusEl, r.icpStatus || '');
+            setText(icpNumberEl, icpNumber);
+            setText(icpStatusEl, icpStatus);
 
             if (r.debug) showDebugPatch({ aizhan: r.debug });
 
             if (!company) {
                 renderAiqichaResult(null);
+                setAizhanStatus(
+                    r.message || '\u7231\u7ad9\u83b7\u53d6\u4fe1\u606f\u5931\u8d25\uff0c\u8bf7\u624b\u52a8\u8bbf\u95ee',
+                    aizhanUrl
+                );
                 return;
             }
 
+            setAizhanStatus('');
             queryICP(company).then(function(aiqichaResult) {
                 renderAiqichaResult(aiqichaResult || { error: 'empty_response' });
                 if (aiqichaResult && aiqichaResult.debug) {
@@ -253,6 +297,10 @@ document.addEventListener('DOMContentLoaded', function() {
             setText(icpNumberEl, '');
             setText(icpStatusEl, '');
             renderAiqichaResult(null);
+            setAizhanStatus(
+                '\u7231\u7ad9\u83b7\u53d6\u4fe1\u606f\u5931\u8d25\uff0c\u8bf7\u624b\u52a8\u8bbf\u95ee',
+                buildAizhanQueryUrl(q, '')
+            );
             showDebugPatch({ aizhanError: String(error) });
         });
         // ??VirusTotal?
