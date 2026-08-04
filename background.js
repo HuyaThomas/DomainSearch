@@ -711,11 +711,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                     }
                     return '';
                 }
+
+                function normalizeAizhanValue(value) {
+                    const text = stripTags(value).trim();
+                    if (!text || /^(?:[-\u2013\u2014]+|\/+|N\/A|null|undefined|\u6682\u65e0|\u65e0|\u672a\u77e5)$/i.test(text)) {
+                        return '';
+                    }
+                    return text;
+                }
                 
                 // 仅从明确节点提取主办单位，避免误抓其他标签文本
-                let company = pick([
+                let company = normalizeAizhanValue(pick([
                     /<span[^>]*id="icp_company"[^>]*>([^<]{1,100})</
-                ]);
+                ]));
                 
                 // 如果提取失败且不是重试，尝试通过后台标签页访问以建立会话
                 if (!company && !isRetry) {
@@ -762,9 +770,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                     html = rAizhan.text || '';
                     
                     // 再次提取
-                    company = pick([
+                    company = normalizeAizhanValue(pick([
                         /<span[^>]*id="icp_company"[^>]*>([^<]{1,100})</
-                    ], html);
+                    ], html));
                 }
 
                 let icpNumber = pick([
@@ -784,7 +792,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                     /状态[^<]*>([^<]{1,20})</
                 ], html);
                 
-                sendResponse({ 
+                icpNumber = normalizeAizhanValue(icpNumber);
+                icpStatus = normalizeAizhanValue(icpStatus);
+
+                const result = { 
                     source: 'aizhan', 
                     url: aizhanUrl, 
                     company, 
@@ -800,7 +811,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                             icpStatus: icpStatus
                         }
                     } 
-                });
+                };
+                if (!company) {
+                    result.error = 'company_not_found';
+                    result.message = '\u7231\u7ad9\u83b7\u53d6\u4fe1\u606f\u5931\u8d25\uff0c\u8bf7\u624b\u52a8\u8bbf\u95ee';
+                }
+                sendResponse(result);
             } catch(e) { 
                 sendResponse({ 
                     source: 'aizhan', 
