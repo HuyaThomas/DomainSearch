@@ -219,10 +219,33 @@ function getAiqichaRestrictionReason(response) {
 
 function looksLikeAiqichaNoResults(html) {
     const source = String(html || '');
-    return /"resultList"\s*:\s*\[\s*\]/i.test(source)
-        || /\u6682\u65e0(?:\u76f8\u5173)?(?:\u4f01\u4e1a|\u641c\u7d22\u7ed3\u679c|\u6570\u636e)/.test(source)
+    return /\u6682\u65e0(?:\u76f8\u5173)?(?:\u4f01\u4e1a|\u641c\u7d22\u7ed3\u679c|\u6570\u636e)/.test(source)
         || /\u672a\u627e\u5230(?:\u76f8\u5173)?(?:\u4f01\u4e1a|\u641c\u7d22\u7ed3\u679c)/.test(source)
         || /\u6ca1\u6709\u627e\u5230(?:\u76f8\u5173)?(?:\u4f01\u4e1a|\u641c\u7d22\u7ed3\u679c)/.test(source);
+}
+
+function getAiqichaLoginState(html) {
+    const source = String(html || '');
+    const normalizeState = (value) => {
+        const normalized = String(value || '').replace(/["']/g, '').toLowerCase();
+        if (normalized === '1' || normalized === 'true') return true;
+        if (normalized === '0' || normalized === 'false' || normalized === 'null') return false;
+        return null;
+    };
+
+    const globalStatus = source.match(/\bwindow\.loginStatus\s*=\s*(true|false|null|[01]|["'][01]["'])/i);
+    if (globalStatus) return normalizeState(globalStatus[1]);
+
+    const pageStatus = source.match(/["'](?:isLogin|loginStatus|hasLogin)["']\s*:\s*(true|false|null|[01]|["'][01]["'])/i);
+    if (pageStatus) return normalizeState(pageStatus[1]);
+
+    if (/["'](?:userInfo|userName)["']\s*:\s*null/i.test(source)
+        || /["']logintype["']\s*:\s*0/i.test(source)
+        || /\u8bf7\u5148\u767b\u5f55|\u767b\u5f55\u540e(?:\u67e5\u770b|\u83b7\u53d6|\u67e5\u8be2)|\u60a8\u8fd8\u672a\u767b\u5f55|\u672a\u767b\u5f55/.test(source)) {
+        return false;
+    }
+
+    return null;
 }
 
 async function fetchAiqichaPage(url) {
@@ -924,13 +947,25 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                         return;
                     }
 
-                    if (looksLikeAiqichaNoResults(html)) {
+                    const loginState = getAiqichaLoginState(html);
+                    if (loginState === false) {
+                        respondRestricted('login_required', {
+                            ...searchDebug,
+                            loginState: loginState,
+                            selection: selectionDebug,
+                            extracted: searchFields
+                        });
+                        return;
+                    }
+
+                    if (loginState === true && looksLikeAiqichaNoResults(html)) {
                         sendResponse({
                             source: 'aiqicha',
                             url: searchUrl,
                             error: 'not_found',
                             debug: {
                                 ...searchDebug,
+                                loginState: loginState,
                                 selection: selectionDebug,
                                 extracted: searchFields
                             }
@@ -940,6 +975,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
                     respondRestricted('session_required', {
                         ...searchDebug,
+                        loginState: loginState,
                         selection: selectionDebug,
                         extracted: searchFields
                     });
