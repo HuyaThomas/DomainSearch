@@ -2,7 +2,7 @@
     "manifest_version": 3,
     "name": "Domain Search",
     "description": "域名信息收集与安全检测",
-    "version": "1.5",
+    "version": "2.0.0",
     "icons": {
         "16": "img/logo.png",
         "48": "img/logo.png",
@@ -17,14 +17,13 @@
         }
     },
     "permissions": [
-        "activeTab",
         "storage",
         "tabs"
     ],
     "host_permissions": [
         "https://223.5.5.5/*",
         "https://aiqicha.baidu.com/*",
-        "https://www.aizhan.com/*",
+        "https://beian.tianyancha.com/*",
         "https://www.virustotal.com/*"
     ],
     "background": {

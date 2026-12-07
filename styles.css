@@ -110,9 +110,9 @@ input#query{width:100%;box-sizing:border-box;border:1px solid var(--border-color
 .cards .icp-number .value{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .cards .full{grid-column:1/-1}
 .cards .span2{grid-column:span 2}
-.aiqicha-status,.aizhan-status{grid-column:1/-1;color:var(--error-color);font-size:12px;line-height:1.5;text-align:center;padding:2px 4px}
-.aiqicha-login-link,.aizhan-query-link{margin-left:4px;color:var(--accent-color);font-weight:700;text-decoration:underline;text-underline-offset:2px}
-.aiqicha-login-link:hover,.aizhan-query-link:hover{color:var(--text-primary)}
+.aiqicha-status,.icp-lookup-status{grid-column:1/-1;color:var(--error-color);font-size:12px;line-height:1.5;text-align:center;padding:2px 4px}
+.aiqicha-login-link,.icp-query-link{margin-left:4px;color:var(--accent-color);font-weight:700;text-decoration:underline;text-underline-offset:2px}
+.aiqicha-login-link:hover,.icp-query-link:hover{color:var(--text-primary)}
 .card{border:1px solid var(--border-color);background:var(--card-bg);border-radius:10px;padding:10px}
 .card .label{color:var(--text-secondary);font-size:12px}
 .card .value{color:var(--text-primary);font-size:16px;margin-top:6px;min-height:20px}

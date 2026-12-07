@@ -1,3 +1,5 @@
+importScripts('vendor/tldts.min.js', 'domain.js');
+
 async function safeFetch(input, init) {
     try {
         const res = await fetch(input, init);
@@ -38,136 +40,28 @@ function stripTags(text) {
     return decodeHtml(text).replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
-function normalizeCompanyName(name) {
-    return stripTags(name)
-        .toLowerCase()
-        .replace(/[·•\s　、,，.。()（）【】\[\]{}<>]/g, '')
-        .replace(/有限责任公司|股份有限公司|集团有限公司|有限公司|公司|集团/g, '');
+function exactCompanyKey(name) {
+    return String(name || '').replace(/\\u([\da-f]{4})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+        .normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase();
 }
 
-function scoreCompanyMatch(query, candidateName, candidatePath) {
-    const q = normalizeCompanyName(query);
-    const c = normalizeCompanyName(candidateName);
-    let score = 0;
-
-    if (q && c) {
-        if (q === c) score += 100;
-        else if (c.includes(q) || q.includes(c)) score += 80;
-        else {
-            const qHead = q.slice(0, Math.min(q.length, 8));
-            const cHead = c.slice(0, Math.min(c.length, 8));
-            if (qHead && cHead && qHead === cHead) score += 35;
-            if (q.length >= 4 && c.length >= 4 && q.slice(0, 4) === c.slice(0, 4)) score += 20;
-        }
+function readAiqichaValue(...values) {
+    for (const value of values) {
+        if (typeof value !== 'string' && typeof value !== 'number') continue;
+        const text = decodeHtml(String(value).replace(/<[^>]*>/g, '')).trim();
+        if (text && !/^(?:[-\u2013\u2014]+|N\/A|null|undefined|\u6682\u65e0|\u65e0|\u672a\u77e5)$/i.test(text)) return text;
     }
-
-    if (candidatePath) {
-        if (/company_detail_/i.test(candidatePath)) score += 10;
-        if (/\/company\//i.test(candidatePath)) score += 8;
-    }
-
-    return score;
+    return '';
 }
 
-function collectAiqichaCandidates(html, query) {
-    const candidates = [];
-    const seen = new Set();
-    const source = String(html || '');
-
-    function addCandidate(path, name, kind) {
-        if (!path) return;
-        const cleanPath = decodeHtml(path).trim();
-        if (!cleanPath) return;
-        if (seen.has(cleanPath)) return;
-        seen.add(cleanPath);
-        candidates.push({
-            path: cleanPath,
-            name: stripTags(name || ''),
-            kind: kind || 'unknown',
-            score: scoreCompanyMatch(query, name, cleanPath)
-        });
-    }
-
-    const anchorRe = /<a[^>]*href="([^"]*(?:company_detail_|\/company\/)[^"]*)"[^>]*>([\s\S]{0,180}?)<\/a>/gi;
-    let m;
-    while ((m = anchorRe.exec(source))) {
-        addCandidate(m[1], m[2], 'anchor');
-    }
-
-    const jsonNameFirstRe = /"(?:entName|companyName|name|title)"\s*:\s*"([^"]{1,120})"[\s\S]{0,220}?"(?:href|url)"\s*:\s*"([^"]*(?:company_detail_|\/company\/)[^"]+)"/gi;
-    while ((m = jsonNameFirstRe.exec(source))) {
-        addCandidate(m[2], m[1], 'json');
-    }
-
-    const jsonPathFirstRe = /"(?:href|url)"\s*:\s*"([^"]*(?:company_detail_|\/company\/)[^"]+)"[\s\S]{0,220}?"(?:entName|companyName|name|title)"\s*:\s*"([^"]{1,120})"/gi;
-    while ((m = jsonPathFirstRe.exec(source))) {
-        addCandidate(m[1], m[2], 'json');
-    }
-
-    const plainPathRe = /(\/(?:company_detail_[a-zA-Z0-9_\-]+|company\/[a-zA-Z0-9_\-]+))/gi;
-    while ((m = plainPathRe.exec(source))) {
-        const path = m[1];
-        const windowStart = Math.max(0, m.index - 160);
-        const windowEnd = Math.min(source.length, m.index + path.length + 220);
-        const snippet = source.slice(windowStart, windowEnd);
-        const nameMatch = snippet.match(/"(?:entName|companyName|name|title)"\s*:\s*"([^"]{1,120})"/i)
-            || snippet.match(/title="([^"]{1,120})"/i)
-            || snippet.match(/>([^<]{2,120})</);
-        addCandidate(path, nameMatch && nameMatch[1], 'path');
-    }
-
-    candidates.sort((a, b) => b.score - a.score);
-    return candidates;
-}
-
-function extractAiqichaFields(html) {
-    const source = String(html || '');
-
-    function pick(reArr) {
-        for (const re of reArr) {
-            const m = source.match(re);
-            if (m && m[1]) return stripTags(m[1]);
-        }
-        return '';
-    }
-
-    const company = pick([
-        /"entName"\s*:\s*"([^"]{1,120})"/i,
-        /"companyName"\s*:\s*"([^"]{1,120})"/i,
-        /<title>\s*([^<>{}]{1,120}?)\s*-\s*爱企查\s*<\/title>/i,
-        /公司名称[^<]*>([^<]{1,120})</i,
-        /企业名称[^<]*>([^<]{1,120})</i
-    ]);
-
-    const legal = pick([
-        /"legalPersonName"\s*:\s*"([^"]{1,80})"/i,
-        /"legalPerson"\s*:\s*"([^"]{1,80})"/i,
-        /法定代表人[^<]*>([^<]{1,80})</i,
-        /法人代表[^<]*>([^<]{1,80})</i,
-        /法人[^<]*>([^<]{1,80})</i
-    ]);
-
-    const capital = pick([
-        /"regCapital"\s*:\s*"([^"]{1,80})"/i,
-        /"registeredCapital"\s*:\s*"([^"]{1,80})"/i,
-        /注册资本[^<]*>([^<]{1,80})</i,
-        /注册资金[^<]*>([^<]{1,80})</i
-    ]);
-
-    const phone = pick([
-        /"telephone"\s*:\s*"([^"]{3,40})"/i,
-        /电话[^<]*>([^<]{3,40})</i,
-        /联系电话[^<]*>([^<]{3,40})</i
-    ]);
-
-    const email = pick([
-        /"email"\s*:\s*"([^"]{3,80})"/i,
-        /邮箱[^<]*>([^<]{3,80})</i,
-        /电子邮箱[^<]*>([^<]{3,80})</i,
-        /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/
-    ]);
-
-    return { company, legal, capital, phone, email };
+function readAiqichaCompany(record) {
+    return {
+        company: readAiqichaValue(record.entName, record.companyName, record.titleName),
+        legal: readAiqichaValue(record.legalPerson, record.legalPersonName, record.titleLegal),
+        capital: readAiqichaValue(record.regCap, record.regCapital, record.registeredCapital),
+        phone: readAiqichaValue(record.telephone, record.phoneinfo?.[0]?.phone, record.contactPhone),
+        email: readAiqichaValue(record.email, record.emailinfo?.[0]?.email, record.contactEmail)
+    };
 }
 
 function hasAiqichaDetailData(fields) {
@@ -253,6 +147,7 @@ async function fetchAiqichaPage(url) {
         credentials: 'include',
         cache: 'no-store',
         redirect: 'manual',
+        signal: AbortSignal.timeout(8000),
         headers: {
             'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
             'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8'
@@ -262,12 +157,10 @@ async function fetchAiqichaPage(url) {
 
 function extractAiqichaPageData(html) {
     const source = String(html || '');
-    const marker = 'window.pageData =';
-    const idx = source.indexOf(marker);
-    if (idx < 0) return null;
+    const marker = /\bwindow\.pageData\s*=\s*/.exec(source);
+    if (!marker) return null;
 
-    let i = idx + marker.length;
-    while (i < source.length && /\s/.test(source[i])) i++;
+    let i = marker.index + marker[0].length;
     if (i >= source.length || (source[i] !== '{' && source[i] !== '[')) return null;
 
     const start = i;
@@ -337,175 +230,275 @@ function findAiqichaResultList(value, depth) {
     return [];
 }
 
-function scoreAiqichaSearchCandidate(normalizedQuery, name, item, index) {
-    const normalizedName = normalizeCompanyName(name);
-    let score = 0;
+const AIQICHA_ORIGIN = 'https://aiqicha.baidu.com';
 
-    if (normalizedQuery && normalizedName) {
-        if (normalizedQuery === normalizedName) score += 120;
-        else if (normalizedName.includes(normalizedQuery) || normalizedQuery.includes(normalizedName)) score += 90;
-        else {
-            const qHead = normalizedQuery.slice(0, Math.min(8, normalizedQuery.length));
-            const nHead = normalizedName.slice(0, Math.min(8, normalizedName.length));
-            if (qHead && nHead && qHead === nHead) score += 40;
-            if (normalizedQuery.slice(0, 4) === normalizedName.slice(0, 4)) score += 20;
-        }
-    }
-
-    if ((item.openStatus || '') === '\u5b58\u7eed') score += 5;
-    if (item.legalPerson) score += 3;
-    if (item.titleLegal) score += 2;
-    if (item.regCap) score += 3;
-    if (item.telephone || item.phoneinfoCount) score += 2;
-    if (item.email || item.emailinfoCount) score += 2;
-    score += Math.max(0, 20 - index);
-    return score;
+function getAiqichaDetailId(value) {
+    const id = String(value ?? '');
+    return /^[a-z0-9_-]{5,}$/i.test(id) ? id : '';
 }
 
-function normalizeAiqichaSearchItem(item, index, normalizedQuery) {
-    const name = stripTags(item.titleName || item.entName || item.companyName || item.name || '');
-    return {
-        index: index,
-        pid: item.pid || '',
-        name: name,
-        score: scoreAiqichaSearchCandidate(normalizedQuery, name, item, index),
-        item: item,
-        fields: {
-            company: name,
-            legal: stripTags(item.legalPerson || item.titleLegal || ''),
-            capital: stripTags(item.regCap || ''),
-            phone: stripTags(item.telephone || (item.phoneinfo && item.phoneinfo[0] && item.phoneinfo[0].phone) || ''),
-            email: stripTags(item.email || (item.emailinfo && item.emailinfo[0] && item.emailinfo[0].email) || '')
-        }
-    };
+function findAiqichaSearchMatches(html, queryKey) {
+    const list = findAiqichaResultList(extractAiqichaPageData(html), 0);
+    const matches = new Map();
+    const unmatchedIds = [];
+    for (const record of list) {
+        if (!record || typeof record !== 'object') continue;
+        const fields = readAiqichaCompany(record);
+        if (exactCompanyKey(fields.company) !== queryKey) continue;
+        const id = getAiqichaDetailId(record.pid);
+        if (!id) unmatchedIds.push({ id, fields });
+        else if (!matches.has(id)) matches.set(id, { id, fields });
+    }
+    if (matches.size || unmatchedIds.length) {
+        return { matches: [...matches.values(), ...unmatchedIds], hasResults: true };
+    }
+
+    // Fall back to an explicitly named company link if structured results are missing.
+    for (const [, attributes, label] of html.matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi)) {
+        const path = attributes.match(/(?:^|\s)href\s*=\s*["']([^"']+)["']/i)?.[1] || '';
+        const id = path.match(/^(?:https:\/\/aiqicha\.baidu\.com)?\/company_detail_([a-z0-9_-]{5,})(?:[?#][^\s]*)?$/i)?.[1];
+        const title = attributes.match(/(?:^|\s)title\s*=\s*["']([^"']+)["']/i)?.[1];
+        const name = readAiqichaValue(title, label);
+        if (id && exactCompanyKey(name) === queryKey) matches.set(id, { id, fields: { company: name } });
+    }
+    return { matches: [...matches.values()], hasResults: list.length > 0 };
 }
 
-function buildAiqichaSearchResultFromPageData(pageData, query, sourceLabel) {
-    const normalizedQuery = normalizeCompanyName(query);
-    const resultList = findAiqichaResultList(pageData, 0);
-    const parsedCandidates = Array.isArray(resultList)
-        ? resultList.map((item, index) => normalizeAiqichaSearchItem(item, index, normalizedQuery)).filter(x => x.name)
-        : [];
-    parsedCandidates.sort((a, b) => b.score - a.score);
+function findAiqichaDetailFields(html, id, queryKey) {
+    const data = extractAiqichaPageData(html);
+    const pending = [data];
+    while (pending.length) {
+        const record = pending.pop();
+        if (!record || typeof record !== 'object') continue;
+        // Related companies are commonly listed in arrays. Only use the profile's own objects.
+        if (Array.isArray(record)) continue;
 
-    if (!parsedCandidates.length) return null;
-
-    const best = parsedCandidates[0];
-    return {
-        pageData: pageData,
-        resultCount: parsedCandidates.length,
-        selected: {
-            index: best.index,
-            pid: best.pid,
-            name: best.name,
-            score: best.score,
-            source: sourceLabel
-        },
-        fields: best.fields,
-        sample: best.item,
-        candidates: parsedCandidates.slice(0, 5)
-    };
-}
-
-function extractAiqichaSearchResult(input, query) {
-    const isStringInput = typeof input === 'string';
-    const source = isStringInput ? String(input || '') : '';
-    const pageData = isStringInput ? extractAiqichaPageData(source) : input;
-    const parsedResult = buildAiqichaSearchResultFromPageData(pageData, query, isStringInput ? 'parsed-list' : 'tab-pageData');
-
-    if (parsedResult) return parsedResult;
-    if (!isStringInput) return null;
-
-    const normalizedQuery = normalizeCompanyName(query);
-
-    function extractWindowValue(windowText, patterns) {
-        for (const re of patterns) {
-            const m = windowText.match(re);
-            if (m && m[1]) return stripTags(m[1]);
-        }
-        return '';
+        const rawId = record.pid ?? record.companyId;
+        const fields = readAiqichaCompany(record);
+        if (String(rawId ?? '') === id && (!fields.company || exactCompanyKey(fields.company) === queryKey)
+            && hasAiqichaDetailData(fields)) return fields;
+        pending.push(...Object.values(record).filter(value => value && typeof value === 'object'));
     }
-
-    const titleRe = /"(?:titleName|entName|companyName)"\s*:\s*"([^"]{1,200})"/gi;
-    const rawCandidates = [];
-    const seen = new Set();
-    let m;
-    let guard = 0;
-    while ((m = titleRe.exec(source)) && guard < 40) {
-        guard++;
-        const name = stripTags(m[1]);
-        const key = normalizeCompanyName(name) || name;
-        if (!name || seen.has(key)) continue;
-        seen.add(key);
-
-        const windowStart = Math.max(0, m.index - 260);
-        const windowEnd = Math.min(source.length, m.index + 6000);
-        const windowText = source.slice(windowStart, windowEnd);
-        const legal = extractWindowValue(windowText, [
-            /"legalPerson"\s*:\s*"([^"]{1,80})"/i,
-            /"titleLegal"\s*:\s*"([^"]{1,80})"/i,
-            /\u6cd5\u5b9a\u4ee3\u8868\u4eba[^<]*>([^<]{1,80})</i,
-            /\u6cd5\u4eba\u4ee3\u8868[^<]*>([^<]{1,80})</i,
-            /\u6cd5\u4eba[^<]*>([^<]{1,80})</i
-        ]);
-        const capital = extractWindowValue(windowText, [
-            /"regCap"\s*:\s*"([^"]{1,80})"/i,
-            /"registeredCapital"\s*:\s*"([^"]{1,80})"/i,
-            /\u6ce8\u518c\u8d44\u672c[^<]*>([^<]{1,80})</i,
-            /\u6ce8\u518c\u8d44\u91d1[^<]*>([^<]{1,80})</i
-        ]);
-        const phone = extractWindowValue(windowText, [
-            /"telephone"\s*:\s*"([^"]{3,40})"/i,
-            /\u7535\u8bdd[^<]*>([^<]{3,40})</i,
-            /\u8054\u7cfb\u7535\u8bdd[^<]*>([^<]{3,40})</i
-        ]);
-        const email = extractWindowValue(windowText, [
-            /"email"\s*:\s*"([^"]{3,80})"/i,
-            /\u90ae\u7bb1[^<]*>([^<]{3,80})</i,
-            /\u7535\u5b50\u90ae\u7bb1[^<]*>([^<]{3,80})</i,
-            /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/
-        ]);
-        const pidMatch = windowText.match(/"pid"\s*:\s*"([^"]{5,})"/i);
-        const regNoMatch = windowText.match(/"regNo"\s*:\s*"([^"]{5,})"/i);
-
-        rawCandidates.push({
-            index: rawCandidates.length,
-            pid: pidMatch ? pidMatch[1] : '',
-            regNo: regNoMatch ? regNoMatch[1] : '',
-            name: name,
-            score: scoreAiqichaSearchCandidate(normalizedQuery, name, { legalPerson: legal, titleLegal: legal, regCap: capital, telephone: phone, email: email }, rawCandidates.length),
-            fields: {
-                company: name,
-                legal: legal,
-                capital: capital,
-                phone: phone,
-                email: email
-            },
-            sample: windowText.slice(0, 1200)
-        });
-    }
-
-    rawCandidates.sort((a, b) => b.score - a.score);
-    if (rawCandidates.length) {
-        const best = rawCandidates[0];
-        return {
-            pageData: pageData,
-            resultCount: rawCandidates.length,
-            selected: {
-                index: best.index,
-                pid: best.pid,
-                regNo: best.regNo,
-                name: best.name,
-                score: best.score,
-                source: 'raw-window'
-            },
-            fields: best.fields,
-            sample: best.sample,
-            candidates: rawCandidates.slice(0, 5)
-        };
-    }
-
     return null;
+}
+
+async function queryAiqichaCompany(query) {
+    const result = { source: 'aiqicha' };
+    const name = String(query || '').trim();
+    if (!name) return { ...result, error: 'invalid_query' };
+    result.url = AIQICHA_ORIGIN + '/s?q=' + encodeURIComponent(name);
+    const search = await fetchAiqichaPage(result.url);
+    const searchRestriction = getAiqichaRestrictionReason(search);
+    result.debug = { searchStatus: search.status };
+    if (searchRestriction) return { ...result, error: 'aiqicha_restricted', restrictionReason: searchRestriction };
+    if (!search.ok) return { ...result, error: 'search_failed' };
+
+    const queryKey = exactCompanyKey(name);
+    const { matches, hasResults } = findAiqichaSearchMatches(search.text, queryKey);
+    const loginState = getAiqichaLoginState(search.text);
+    if (matches.length > 1) return { ...result, error: 'ambiguous_company' };
+    if (!matches.length) {
+        if (loginState === false) return { ...result, error: 'aiqicha_restricted', restrictionReason: 'login_required' };
+        if (hasResults || (loginState === true && looksLikeAiqichaNoResults(search.text))) {
+            return { ...result, error: 'not_found' };
+        }
+        return { ...result, error: 'aiqicha_restricted', restrictionReason: 'session_required' };
+    }
+
+    const { id, fields: searchFields } = matches[0];
+    let fields = searchFields;
+    let detailRestriction = '';
+    let detailUnavailable = false;
+    if (id && [searchFields.legal, searchFields.capital, searchFields.phone, searchFields.email].some(value => !value)) {
+        const detailUrl = AIQICHA_ORIGIN + '/company_detail_' + id;
+        const detail = await fetchAiqichaPage(detailUrl);
+        detailRestriction = getAiqichaRestrictionReason(detail);
+        result.debug.detailStatus = detail.status;
+        if (!detailRestriction && detail.ok) {
+            const detailFields = findAiqichaDetailFields(detail.text, id, queryKey);
+            if (detailFields) fields = mergeAiqichaFields(detailFields, searchFields, name);
+            else if (getAiqichaLoginState(detail.text) === false) detailRestriction = 'login_required';
+            else detailUnavailable = true;
+        } else if (!detailRestriction) {
+            detailUnavailable = true;
+        }
+    }
+
+    if (loginState === false || detailRestriction) {
+        const restrictionReason = detailRestriction || 'login_required';
+        if (!hasAiqichaDetailData(fields)) {
+            return { ...result, ...fields, error: 'aiqicha_restricted', restrictionReason };
+        }
+        return { ...result, ...fields, warning: 'aiqicha_restricted', restrictionReason };
+    }
+    if (detailUnavailable && !hasAiqichaDetailData(fields)) {
+        return { ...result, ...fields, error: 'detail_unavailable' };
+    }
+    return { ...result, ...fields };
+}
+
+const TIAN_YAN_CHA_ICP_ORIGIN = 'https://beian.tianyancha.com';
+
+function readIcpCell(html) {
+    return decodeHtml(String(html || '').replace(/<[^>]*>/g, '')).trim();
+}
+
+function icpDomainMatches(cell, domain) {
+    return readIcpCell(cell.replace(/<br\b[^>]*>/gi, ' '))
+        .toLowerCase().split(/[\s,\u3001\uff0c;]+/).includes(domain);
+}
+
+function findTianyanchaIcpRecord(html, domain) {
+    const tables = html.matchAll(/<table\b[^>]*>([\s\S]*?)<\/table>/gi);
+    for (const [, table] of tables) {
+        const headings = Array.from(table.matchAll(/<th\b[^>]*>([\s\S]*?)<\/th>/gi), match => readIcpCell(match[1]));
+        const numberIndex = headings.indexOf('\u7f51\u7ad9\u5907\u6848/\u8bb8\u53ef\u8bc1\u53f7');
+        const ownerIndex = headings.indexOf('\u4e3b\u529e\u5355\u4f4d\u540d\u79f0');
+        const domainIndex = headings.indexOf('\u7f51\u7ad9\u57df\u540d');
+        if ([numberIndex, ownerIndex, domainIndex].includes(-1)) continue;
+
+        for (const [, row] of table.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)) {
+            const cells = Array.from(row.matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/gi), match => match[1]);
+            if (cells.length <= Math.max(numberIndex, ownerIndex, domainIndex)) continue;
+            if (!icpDomainMatches(cells[domainIndex], domain)) continue;
+
+            const numberCell = cells[numberIndex];
+            const icpNumber = readIcpCell(numberCell);
+            if (!icpNumber || icpNumber === '-') continue;
+            const ownerCell = cells[ownerIndex];
+            const owner = readIcpCell(ownerCell);
+            const companyProfile = ownerCell.match(/<a\b[^>]*\shref\s*=\s*["']https:\/\/www\.tianyancha\.com\/company\/\d+\/?["'][^>]*>([\s\S]*?)<\/a>/i);
+            const detailLink = numberCell.match(/\bhref\s*=\s*["']([^"']+)["']/i);
+            const path = detailLink?.[1].match(/^(?:https:\/\/beian\.tianyancha\.com)?(\/i[a-z0-9]+)\/?$/i)?.[1];
+            return {
+                icpNumber,
+                company: owner === '-' ? '' : owner,
+                hasCompanyProfile: !!companyProfile && readIcpCell(companyProfile[1]) === owner,
+                detailUrl: path ? TIAN_YAN_CHA_ICP_ORIGIN + path : ''
+            };
+        }
+    }
+    return null;
+}
+
+function readTianyanchaIcpStatus(html, domain, icpNumber) {
+    for (const [, table] of html.matchAll(/<table\b[^>]*>([\s\S]*?)<\/table>/gi)) {
+        const fields = new Map();
+        for (const [, row] of table.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)) {
+            const cells = Array.from(row.matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/gi), match => match[1]);
+            for (let i = 0; i + 1 < cells.length; i += 2) {
+                fields.set(readIcpCell(cells[i]), cells[i + 1]);
+            }
+        }
+        if (readIcpCell(fields.get('\u7f51\u7ad9\u5907\u6848/\u8bb8\u53ef\u53f7')) !== icpNumber) continue;
+        if (!icpDomainMatches(fields.get('\u7f51\u7ad9\u57df\u540d') || '', domain)) continue;
+
+        const status = readIcpCell(fields.get('\u4e3b\u529e\u5355\u4f4d\u6027\u8d28'));
+        return status === '-' ? '' : status;
+    }
+    return '';
+}
+
+function fetchTianyanchaIcpPage(url) {
+    return safeFetch(url, {
+        credentials: 'omit',
+        redirect: 'error',
+        signal: AbortSignal.timeout(6500),
+        headers: { 'Accept': 'text/html', 'Accept-Language': 'zh-CN,zh;q=0.9' }
+    });
+}
+
+async function queryTianyanchaIcp(query) {
+    const domain = getDomainTarget(query)?.registeredDomain;
+    const result = { source: 'tianyancha', company: '', icpNumber: '', icpStatus: '' };
+    if (!domain) return { ...result, error: 'invalid_domain' };
+
+    result.url = TIAN_YAN_CHA_ICP_ORIGIN + '/search/' + encodeURIComponent(domain);
+    const search = await fetchTianyanchaIcpPage(result.url);
+    result.debug = { domain, searchUrl: result.url, searchStatus: search.status };
+    if (!search.ok) return { ...result, error: 'fetch_failed' };
+
+    const record = findTianyanchaIcpRecord(search.text, domain);
+    if (!record) {
+        const noResults = /\u6ca1\u6709\u627e\u5230\u76f8\u5173\u7ed3\u679c/.test(search.text);
+        return { ...result, error: noResults ? 'not_found' : 'no_matching_record' };
+    }
+
+    result.company = record.company;
+    result.icpNumber = record.icpNumber;
+    result.detailUrl = record.detailUrl;
+    if (record.detailUrl) {
+        const detail = await fetchTianyanchaIcpPage(record.detailUrl);
+        result.debug.detailUrl = record.detailUrl;
+        result.debug.detailStatus = detail.status;
+        if (detail.ok) result.icpStatus = readTianyanchaIcpStatus(detail.text, domain, record.icpNumber);
+    }
+    if (result.icpStatus) {
+        result.icpStatusSource = 'detail';
+    } else if (record.hasCompanyProfile && /(?:\u6709\u9650\u516c\u53f8|\u6709\u9650\u8d23\u4efb\u516c\u53f8)$/.test(record.company)) {
+        result.icpStatus = '\u4f01\u4e1a';
+        result.icpStatusSource = 'company_profile';
+    }
+    result.debug.icpStatusSource = result.icpStatusSource || 'unavailable';
+    result.canLookupCompany = result.icpStatus !== '\u4e2a\u4eba'
+        && (result.icpStatus === '\u4f01\u4e1a' || record.hasCompanyProfile);
+    return result;
+}
+
+const VIRUSTOTAL_CATEGORIES = ['malicious', 'suspicious', 'harmless', 'undetected', 'timeout',
+    'confirmed-timeout', 'failure', 'type-unsupported'];
+
+function normalizeVirusTotalReport(attributes) {
+    const stats = attributes?.last_analysis_stats;
+    if (!stats || typeof stats !== 'object' || Array.isArray(stats)) return null;
+
+    const counts = Object.fromEntries(VIRUSTOTAL_CATEGORIES.map(category => {
+        const count = stats[category];
+        return [category, Number.isSafeInteger(count) && count > 0 ? count : 0];
+    }));
+    const { malicious, suspicious, harmless, undetected } = counts;
+    const ratedEngines = malicious + suspicious + harmless + undetected;
+    const totalEngines = Object.values(counts).reduce((total, count) => total + count, 0);
+    const status = malicious ? 'Malicious' : suspicious ? 'Suspicious' : harmless ? 'Clean' : 'Undetected';
+    const priority = { malicious: 0, suspicious: 1, harmless: 2, undetected: 3 };
+    const vendors = Object.entries(attributes.last_analysis_results || {}).map(([name, verdict]) => ({
+        name,
+        category: VIRUSTOTAL_CATEGORIES.includes(verdict?.category) ? verdict.category : 'unknown',
+        result: typeof verdict?.result === 'string' ? verdict.result.trim() : ''
+    })).sort((a, b) => (priority[a.category] ?? 4) - (priority[b.category] ?? 4));
+
+    return { maliciousCount: malicious, totalEngines, ratedEngines, suspiciousCount: suspicious, status, vendors };
+}
+
+async function queryVirusTotalDomain(domain, apiKey) {
+    const result = { source: 'virustotal' };
+    if (getDomainTarget(domain)?.hostname !== domain || !domain) {
+        return { ...result, error: 'invalid_domain' };
+    }
+    if (typeof apiKey !== 'string' || !apiKey.trim()) return { ...result, error: 'missing_key' };
+
+    const url = 'https://www.virustotal.com/api/v3/domains/' + encodeURIComponent(domain);
+    const response = await safeFetch(url, {
+        credentials: 'omit',
+        redirect: 'error',
+        signal: AbortSignal.timeout(8000),
+        headers: { 'x-apikey': apiKey.trim(), Accept: 'application/json' }
+    });
+    result.debug = { domain, apiStatus: response.status };
+
+    if (!response.ok) {
+        const errors = { 401: 'invalid_key', 403: 'access_denied', 404: 'no_data', 429: 'rate_limited' };
+        return { ...result, error: errors[response.status] || 'request_failed' };
+    }
+
+    let report;
+    try {
+        report = normalizeVirusTotalReport(JSON.parse(response.text)?.data?.attributes);
+    } catch {
+        return { ...result, error: 'invalid_response' };
+    }
+    if (!report || !report.ratedEngines) return { ...result, ...report, error: 'no_data' };
+    return { ...result, ...report };
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
@@ -514,16 +507,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             const target = msg.target || '';
             let ip = '';
             
-            if (target) {
-                const r = await safeFetch('https://223.5.5.5/resolve?name=' + encodeURIComponent(target) + '&type=A');
+            if (target && getDomainTarget(target)?.hostname === target) {
+                const r = await safeFetch('https://223.5.5.5/resolve?name=' + encodeURIComponent(target) + '&type=A', {
+                    signal: AbortSignal.timeout(6500)
+                });
                 if (r.ok) {
                     try {
                         const j = JSON.parse(r.text);
-                        const ans = (j && j.Answer) || [];
-                        const a = ans.find(x => x.type === 1) || ans[0];
-                        if (a) { 
-                            ip = a.data; 
-                        }
+                        const answers = (j?.Status === 0 || j?.Status == null) && Array.isArray(j?.Answer)
+                            ? j.Answer : [];
+                        const record = answers.find(answer => answer?.type === 1 && typeof answer.data === 'string'
+                            && /^\d{1,3}(?:\.\d{1,3}){3}$/.test(answer.data)
+                            && answer.data.split('.').every(octet => Number(octet) <= 255));
+                        if (record) ip = record.data;
                     } catch(e) {
                         // DNS解析失败，保持ip为空
                     }
@@ -535,569 +531,30 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
 
         if (msg && msg.type === 'queryVirusTotal') {
-            const domain = msg.domain || '';
-            const apiKey = msg.apiKey || '';
-            
             try {
-                let result = { source: 'virustotal', domain: domain };
-                let debug = {
-                    domain: domain,
-                    apiKeyProvided: !!apiKey,
-                    apiUsed: false,
-                    apiStatus: 0,
-                    apiResponseLength: 0,
-                    apiResponseSample: '',
-                    htmlLength: 0,
-                    htmlSample: '',
-                    error: null
-                };
-                
-                // 优先使用API
-                if (apiKey) {
-                    const apiUrl = `https://www.virustotal.com/api/v3/domains/${encodeURIComponent(domain)}`;
-                    const apiRes = await safeFetch(apiUrl, {
-                        headers: {
-                            'x-apikey': apiKey,
-                            'Accept': 'application/json'
-                        }
-                    });
-                    
-                    debug.apiUsed = true;
-                    debug.apiStatus = apiRes.status;
-                    debug.apiResponseLength = apiRes.text ? apiRes.text.length : 0;
-                    debug.apiResponseSample = apiRes.text ? apiRes.text.substring(0, 500) : '';
-                    
-                    if (apiRes.ok && apiRes.text) {
-                        try {
-                            const apiData = JSON.parse(apiRes.text);
-                            const data = apiData.data || {};
-                            const attributes = data.attributes || {};
-                            const lastAnalysisStats = attributes.last_analysis_stats || {};
-                            const whois = attributes.whois || '';
-                            
-                            result.maliciousCount = lastAnalysisStats.malicious || 0;
-                            result.totalEngines = (lastAnalysisStats.malicious || 0) + (lastAnalysisStats.undetected || 0) + (lastAnalysisStats.harmless || 0);
-                            result.status = result.maliciousCount > 0 ? 'Malicious' : 'Clean';
-                            
-                            // 提取注册商信息
-                            const registrarMatch = whois.match(/Registrar:\s*([^\n\r]+)/i);
-                            if (registrarMatch) {
-                                result.registrar = registrarMatch[1].trim();
-                            }
-                            
-                            // 提取创建时间
-                            const creationMatch = whois.match(/Creation Date:\s*([^\n\r]+)/i);
-                            if (creationMatch) {
-                                result.creationDate = creationMatch[1].trim();
-                            }
-                            
-                            // 最后分析时间
-                            if (attributes.last_analysis_date) {
-                                result.lastAnalysis = new Date(attributes.last_analysis_date * 1000).toLocaleString();
-                            }
-                            
-                            // 提取厂商检测结果
-                            const lastAnalysisResults = attributes.last_analysis_results || {};
-                            const allVendors = Object.entries(lastAnalysisResults).map(([name, data]) => ({
-                                name: name,
-                                result: data.result || 'Unknown'
-                            }));
-                            
-                            // 按优先级排序：Malicious/Malware/Phishing > Clean > Unknown/Unrated
-                            allVendors.sort((a, b) => {
-                                const getPriority = (result) => {
-                                    const resultLower = (result || '').toLowerCase();
-                                    if (resultLower === 'malicious' || resultLower === 'malware' || resultLower === 'phishing') return 1;
-                                    if (resultLower === 'clean') return 2;
-                                    return 3; // Unknown, Unrated, 其他
-                                };
-                                return getPriority(a.result) - getPriority(b.result);
-                            });
-                            
-                            result.vendors = allVendors; // 显示所有厂商
-                            
-                            result.debug = debug;
-                            sendResponse(result);
-                            return;
-                        } catch (parseError) {
-                            debug.error = 'API JSON parse error: ' + parseError.message;
-                        }
-                    }
-                }
-                
-                // API失败或未提供API Key，回退到HTML解析
-                const vtUrl = `https://www.virustotal.com/gui/domain/${encodeURIComponent(domain)}`;
-                const rVt = await safeFetch(vtUrl, {
-                    credentials: 'include',
-                    headers: {
-                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-                        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8',
-                        'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-                        'Accept-Encoding': 'gzip, deflate, br',
-                        'Referer': 'https://www.virustotal.com/'
-                    }
-                });
-                
-                debug.htmlLength = rVt.text ? rVt.text.length : 0;
-                debug.htmlSample = rVt.text ? rVt.text.substring(0, 500) : '';
-                
-                if (rVt.ok && rVt.text) {
-                    const html = rVt.text;
-                    
-                    // 尝试从HTML中提取数据
-                    const maliciousMatch = html.match(/"malicious":\s*(\d+)/);
-                    const totalMatch = html.match(/"total":\s*(\d+)/);
-                    
-                    if (maliciousMatch && totalMatch) {
-                        result.maliciousCount = parseInt(maliciousMatch[1]);
-                        result.totalEngines = parseInt(totalMatch[1]);
-                        result.status = result.maliciousCount > 0 ? 'Malicious' : 'Clean';
-                    }
-                }
-                
-                result.debug = debug;
-                sendResponse(result);
-                return;
-                
-            } catch (error) {
-                sendResponse({ 
-                    source: 'virustotal', 
-                    domain: domain, 
-                    error: String(error),
-                    debug: { error: String(error) }
-                });
-                return;
+                sendResponse(await queryVirusTotalDomain(msg.domain, msg.apiKey));
+            } catch {
+                sendResponse({ source: 'virustotal', error: 'request_failed' });
             }
+            return;
         }
 
-        if (msg && msg.type === 'queryAizhan') {
-            const q = msg.query || '';
-            const isRetry = msg.isRetry || false;
-            
+        if (msg && msg.type === 'queryTianyanchaIcp') {
             try {
-                const aizhanUrl = 'https://www.aizhan.com/cha/' + encodeURIComponent(q);
-                let rAizhan = await safeFetch(aizhanUrl, { 
-                    credentials: 'include',
-                    headers: {
-                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-                        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8',
-                        'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-                        'Accept-Encoding': 'gzip, deflate, br',
-                        'Referer': 'https://www.aizhan.com/'
-                    }
-                });
-                
-                if (!rAizhan.ok) { 
-                    sendResponse({ 
-                        source: 'aizhan', 
-                        url: aizhanUrl, 
-                        error: 'fetch_failed', 
-                        debug: { 
-                            aizhanUrl, 
-                            aizhanStatus: rAizhan.status,
-                            purpose: '获取备案信息'
-                        } 
-                    }); 
-                    return; 
-                }
-                
-                let html = rAizhan.text || '';
-                
-                function pick(reArr, text) {
-                    text = text || html;
-                    for (const re of reArr) { 
-                        const m = text.match(re); 
-                        if (m && m[1]) return m[1].trim(); 
-                    }
-                    return '';
-                }
-
-                function normalizeAizhanValue(value) {
-                    const text = stripTags(value).trim();
-                    if (!text || /^(?:[-\u2013\u2014]+|\/+|N\/A|null|undefined|\u6682\u65e0|\u65e0|\u672a\u77e5)$/i.test(text)) {
-                        return '';
-                    }
-                    return text;
-                }
-                
-                // 仅从明确节点提取主办单位，避免误抓其他标签文本
-                let company = normalizeAizhanValue(pick([
-                    /<span[^>]*id="icp_company"[^>]*>([^<]{1,100})</
-                ]));
-                
-                // 如果提取失败且不是重试，尝试通过后台标签页访问以建立会话
-                if (!company && !isRetry) {
-                    // 创建后台标签页访问目标URL
-                    await new Promise(resolve => {
-                        chrome.tabs.create({ url: aizhanUrl, active: false }, (tab) => {
-                            if (!tab) { resolve(); return; }
-                            const tabId = tab.id;
-                            let finished = false;
-                            
-                            // 清理函数
-                            const cleanup = () => {
-                                if (finished) return;
-                                finished = true;
-                                chrome.tabs.onUpdated.removeListener(listener);
-                                chrome.tabs.remove(tabId).catch(() => {});
-                                resolve();
-                            };
-
-                            // 超时保护 (8秒)
-                            setTimeout(cleanup, 8000);
-
-                            const listener = (tid, changeInfo) => {
-                                if (tid === tabId && changeInfo.status === 'complete') {
-                                    // 稍微等待一下JS执行和Cookie写入
-                                    setTimeout(cleanup, 2000);
-                                }
-                            };
-                            chrome.tabs.onUpdated.addListener(listener);
-                        });
-                    });
-                    
-                    // 重试获取
-                    rAizhan = await safeFetch(aizhanUrl, { 
-                        credentials: 'include',
-                        headers: {
-                            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-                            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8',
-                            'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-                            'Accept-Encoding': 'gzip, deflate, br',
-                            'Referer': 'https://www.aizhan.com/'
-                        }
-                    });
-                    html = rAizhan.text || '';
-                    
-                    // 再次提取
-                    company = normalizeAizhanValue(pick([
-                        /<span[^>]*id="icp_company"[^>]*>([^<]{1,100})</
-                    ], html));
-                }
-
-                let icpNumber = pick([
-                    /<a[^>]*id="icp_icp"[^>]*>([^<]{1,50})</,
-                    /备案号[^<]*>([^<]{1,50})</,
-                    /备案信息[^<]*备案号[^<]*>([^<]{1,50})</,
-                    /([京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼使领][A-Z][0-9A-Z]{4,10}ICP备[0-9]{4,8}号[^<]*)/,
-                    /许可证号[^<]*>([^<]{1,50})</
-                ], html);
-                
-                let icpStatus = pick([
-                    /<span[^>]*id="icp_type"[^>]*>([^<]{1,20})</,
-                    /性质:\s*<span[^>]*>([^<]{1,20})</,
-                    /性质[^<]*>([^<]{1,20})</,
-                    /备案信息[^<]*性质[^<]*>([^<]{1,20})</,
-                    /备案状态[^<]*>([^<]{1,20})</,
-                    /状态[^<]*>([^<]{1,20})</
-                ], html);
-                
-                icpNumber = normalizeAizhanValue(icpNumber);
-                icpStatus = normalizeAizhanValue(icpStatus);
-
-                const result = { 
-                    source: 'aizhan', 
-                    url: aizhanUrl, 
-                    company, 
-                    icpNumber, 
-                    icpStatus, 
-                    debug: {
-                        aizhanUrl, 
-                        aizhanStatus: rAizhan.status,
-                        purpose: '获取备案信息',
-                        extracted: {
-                            company: company,
-                            icpNumber: icpNumber,
-                            icpStatus: icpStatus
-                        }
-                    } 
-                };
-                if (!company) {
-                    result.error = 'company_not_found';
-                    result.message = '\u7231\u7ad9\u83b7\u53d6\u4fe1\u606f\u5931\u8d25\uff0c\u8bf7\u624b\u52a8\u8bbf\u95ee';
-                }
-                sendResponse(result);
-            } catch(e) { 
-                sendResponse({ 
-                    source: 'aizhan', 
-                    url: '', 
-                    error: String(e),
-                    debug: {
-                        purpose: '获取备案信息',
-                        error: String(e)
-                    }
-                }); 
-                return; 
+                sendResponse(await queryTianyanchaIcp(msg.query));
+            } catch (error) {
+                sendResponse({ source: 'tianyancha', error: 'lookup_failed', debug: { error: String(error) } });
             }
+            return;
         }
 
         if (msg && msg.type === 'queryICP') {
-            const q = String(msg.query || '').trim();
-            const searchUrl = 'https://aiqicha.baidu.com/s?q=' + encodeURIComponent(q);
-
-            const respondRestricted = (reason, debug) => {
-                sendResponse({
-                    source: 'aiqicha',
-                    url: searchUrl,
-                    error: 'aiqicha_restricted',
-                    message: '\u7231\u4f01\u67e5\u9650\u5236\u4e86\u672c\u6b21\u67e5\u8be2\uff0c\u8bf7\u5148\u767b\u5f55',
-                    restrictionReason: reason,
-                    debug: debug
-                });
-            };
-
-            const respondWithFields = (fields, url, debug, warning) => {
-                const payload = {
-                    source: 'aiqicha',
-                    url: url || searchUrl,
-                    company: fields.company || q,
-                    legal: fields.legal || '',
-                    capital: fields.capital || '',
-                    phone: fields.phone || '',
-                    email: fields.email || '',
-                    debug: debug
-                };
-                if (warning) {
-                    payload.warning = warning;
-                    payload.message = '\u7231\u4f01\u67e5\u9650\u5236\u4e86\u672c\u6b21\u67e5\u8be2\uff0c\u8bf7\u5148\u767b\u5f55';
-                }
-                sendResponse(payload);
-            };
-
-            if (!q) {
-                sendResponse({
-                    source: 'aiqicha',
-                    url: searchUrl,
-                    error: 'invalid_query'
-                });
-                return;
-            }
-
             try {
-                const rSearch = await fetchAiqichaPage(searchUrl);
-                const searchRestriction = getAiqichaRestrictionReason(rSearch);
-                const searchDebug = {
-                    searchUrl: { url: searchUrl, purpose: 'search company info' },
-                    searchStatus: rSearch.status,
-                    responseUrl: rSearch.url,
-                    redirected: rSearch.redirected,
-                    contentType: rSearch.contentType,
-                    responseType: rSearch.responseType,
-                    htmlSample: String(rSearch.text || '').substring(0, 1000)
-                };
-
-                if (searchRestriction) {
-                    respondRestricted(searchRestriction, searchDebug);
-                    return;
-                }
-
-                if (!rSearch.ok) {
-                    sendResponse({
-                        source: 'aiqicha',
-                        url: searchUrl,
-                        error: 'search_failed',
-                        debug: searchDebug
-                    });
-                    return;
-                }
-
-                const html = rSearch.text || '';
-                const searchHit = extractAiqichaSearchResult(html, q);
-                const searchExtracted = extractAiqichaFields(html);
-                const searchFields = mergeAiqichaFields(
-                    searchHit && searchHit.fields,
-                    searchExtracted,
-                    q
-                );
-                let candidates = collectAiqichaCandidates(html, q);
-                const selectedName = searchHit && searchHit.selected
-                    ? searchHit.selected.name
-                    : searchFields.company;
-                const selectedPid = searchHit && searchHit.selected
-                    ? String(searchHit.selected.pid || '')
-                    : '';
-
-                if (/^[A-Za-z0-9_-]{5,}$/.test(selectedPid)
-                    && !candidates.some(candidate => candidate.path.includes(selectedPid))) {
-                    candidates.push({
-                        path: '/company_detail_' + selectedPid,
-                        name: selectedName,
-                        kind: 'pageData-pid',
-                        score: scoreCompanyMatch(q, selectedName, '/company_detail_' + selectedPid)
-                    });
-                }
-
-                const normalizedSelectedName = normalizeCompanyName(selectedName || q);
-                candidates = candidates.map((candidate, index) => {
-                    let selectionScore = candidate.score || 0;
-                    const normalizedCandidateName = normalizeCompanyName(candidate.name);
-                    if (selectedPid && candidate.path.includes(selectedPid)) selectionScore += 300;
-                    if (normalizedSelectedName && normalizedCandidateName === normalizedSelectedName) {
-                        selectionScore += 200;
-                    } else {
-                        selectionScore += scoreCompanyMatch(selectedName || q, candidate.name, candidate.path);
-                    }
-                    return { ...candidate, index: index, selectionScore: selectionScore };
-                }).sort((a, b) => b.selectionScore - a.selectionScore);
-
-                const selectionDebug = searchHit ? {
-                    method: searchHit.selected.source,
-                    candidateCount: searchHit.resultCount,
-                    chosenIndex: searchHit.selected.index,
-                    chosenPid: searchHit.selected.pid,
-                    chosenName: searchHit.selected.name,
-                    chosenScore: searchHit.selected.score
-                } : {
-                    method: 'html-candidates',
-                    candidateCount: candidates.length,
-                    chosenName: candidates[0] ? candidates[0].name : ''
-                };
-
-                if (!candidates.length) {
-                    if (hasAiqichaDetailData(searchFields)) {
-                        respondWithFields(searchFields, searchUrl, {
-                            ...searchDebug,
-                            selection: { ...selectionDebug, detailMethod: 'search-page-only' },
-                            extracted: searchFields
-                        });
-                        return;
-                    }
-
-                    const loginState = getAiqichaLoginState(html);
-                    if (loginState === false) {
-                        respondRestricted('login_required', {
-                            ...searchDebug,
-                            loginState: loginState,
-                            selection: selectionDebug,
-                            extracted: searchFields
-                        });
-                        return;
-                    }
-
-                    if (loginState === true && looksLikeAiqichaNoResults(html)) {
-                        sendResponse({
-                            source: 'aiqicha',
-                            url: searchUrl,
-                            error: 'not_found',
-                            debug: {
-                                ...searchDebug,
-                                loginState: loginState,
-                                selection: selectionDebug,
-                                extracted: searchFields
-                            }
-                        });
-                        return;
-                    }
-
-                    respondRestricted('session_required', {
-                        ...searchDebug,
-                        loginState: loginState,
-                        selection: selectionDebug,
-                        extracted: searchFields
-                    });
-                    return;
-                }
-
-                const tried = [];
-                const maxAttempts = Math.min(candidates.length, 5);
-                for (let i = 0; i < maxAttempts; i++) {
-                    const candidate = candidates[i];
-                    let detailUrl;
-                    try {
-                        detailUrl = new URL(candidate.path, 'https://aiqicha.baidu.com/').href;
-                    } catch (e) {
-                        continue;
-                    }
-                    if (!/^https:\/\/aiqicha\.baidu\.com\//i.test(detailUrl)) continue;
-
-                    const rDetail = await fetchAiqichaPage(detailUrl);
-                    const detailRestriction = getAiqichaRestrictionReason(rDetail);
-                    const detailHtml = rDetail.text || '';
-                    const extracted = detailRestriction ? {} : extractAiqichaFields(detailHtml);
-                    const mergedFields = mergeAiqichaFields(extracted, searchFields, candidate.name || q);
-
-                    tried.push({
-                        path: candidate.path,
-                        name: candidate.name,
-                        score: candidate.selectionScore,
-                        status: rDetail.status,
-                        ok: rDetail.ok,
-                        responseUrl: rDetail.url,
-                        restrictionReason: detailRestriction,
-                        extracted: extracted,
-                        htmlSample: detailHtml.substring(0, 1000)
-                    });
-
-                    if (!detailRestriction && rDetail.ok && hasAiqichaDetailData(mergedFields)) {
-                        respondWithFields(mergedFields, detailUrl, {
-                            ...searchDebug,
-                            selection: {
-                                ...selectionDebug,
-                                detailMethod: 'candidate-detail',
-                                chosenDetailIndex: i,
-                                chosenPath: candidate.path,
-                                chosenName: candidate.name,
-                                chosenScore: candidate.selectionScore
-                            },
-                            candidates: candidates.slice(0, 5),
-                            tried: tried,
-                            extracted: mergedFields
-                        });
-                        return;
-                    }
-                }
-
-                const restrictionAttempt = tried.find(attempt => attempt.restrictionReason);
-                if (hasAiqichaDetailData(searchFields)) {
-                    respondWithFields(searchFields, searchUrl, {
-                        ...searchDebug,
-                        selection: { ...selectionDebug, detailMethod: 'search-page-fallback' },
-                        candidates: candidates.slice(0, 5),
-                        tried: tried,
-                        extracted: searchFields
-                    }, restrictionAttempt ? 'aiqicha_restricted' : '');
-                    return;
-                }
-
-                if (restrictionAttempt || tried.some(attempt => attempt.ok && !hasAiqichaDetailData(attempt.extracted))) {
-                    respondRestricted(
-                        restrictionAttempt ? restrictionAttempt.restrictionReason : 'session_required',
-                        {
-                            ...searchDebug,
-                            selection: selectionDebug,
-                            candidates: candidates.slice(0, 5),
-                            tried: tried,
-                            extracted: searchFields
-                        }
-                    );
-                    return;
-                }
-
-                sendResponse({
-                    source: 'aiqicha',
-                    url: searchUrl,
-                    error: 'detail_failed',
-                    debug: {
-                        ...searchDebug,
-                        selection: selectionDebug,
-                        candidates: candidates.slice(0, 5),
-                        tried: tried,
-                        extracted: searchFields
-                    }
-                });
-                return;
-            } catch(e) {
-                sendResponse({
-                    source: 'aiqicha',
-                    url: searchUrl,
-                    error: String(e),
-                    debug: {
-                        purpose: 'get company info',
-                        error: String(e)
-                    }
-                });
-                return;
+                sendResponse(await queryAiqichaCompany(msg.query));
+            } catch {
+                sendResponse({ source: 'aiqicha', error: 'request_failed' });
             }
+            return;
         }
         sendResponse({});
     })();
